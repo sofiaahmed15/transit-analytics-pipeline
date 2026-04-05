@@ -2,12 +2,6 @@ import streamlit as st
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
-import snowflake.connector
-import os
-from dotenv import load_dotenv
-
-# Load from .env for LOCAL development
-load_dotenv()
 
 st.set_page_config(
     page_title="TTC Transit Analytics",
@@ -26,95 +20,138 @@ h2 { color: #2E75B6; font-size: 1.1rem; }
 </style>
 """, unsafe_allow_html=True)
 
-@st.cache_resource
-def get_connection():
-    """Get Snowflake connection with error handling for both local and cloud"""
-    try:
-        # Try to get from Streamlit secrets first (Cloud), then from env vars (Local)
-        try:
-            account = st.secrets["snowflake"]["account"]
-            user = st.secrets["snowflake"]["user"]
-            password = st.secrets["snowflake"]["password"]
-            warehouse = st.secrets["snowflake"]["warehouse"]
-            database = st.secrets["snowflake"]["database"]
-            schema = st.secrets["snowflake"]["schema"]
-        except (KeyError, FileNotFoundError):
-            # Fallback to environment variables for local development
-            account = os.getenv("SNOWFLAKE_ACCOUNT")
-            user = os.getenv("SNOWFLAKE_USER")
-            password = os.getenv("SNOWFLAKE_PASSWORD")
-            warehouse = os.getenv("SNOWFLAKE_WAREHOUSE")
-            database = os.getenv("SNOWFLAKE_DATABASE")
-            schema = os.getenv("SNOWFLAKE_SCHEMA")
-        
-        # Check if all required credentials exist
-        if not all([account, user, password, warehouse, database, schema]):
-            st.error("❌ Missing Snowflake credentials!")
-            st.info("""
-            **For Streamlit Cloud:**
-            1. Go to your app → Manage app → Secrets
-            2. Add this TOML format:
-            ```toml
-            [snowflake]
-            account = "your_account"
-            user = "your_user"
-            password = "your_password"
-            warehouse = "your_warehouse"
-            database = "your_database"
-            schema = "your_schema"
-            ```
-            
-            **For Local Development:**
-            Create `.env` file in project root with:
-            ```
-            SNOWFLAKE_ACCOUNT=your_account
-            SNOWFLAKE_USER=your_user
-            SNOWFLAKE_PASSWORD=your_password
-            SNOWFLAKE_WAREHOUSE=your_warehouse
-            SNOWFLAKE_DATABASE=your_database
-            SNOWFLAKE_SCHEMA=your_schema
-            ```
-            """)
-            st.stop()
-        
-        conn = snowflake.connector.connect(
-            account=account,
-            user=user,
-            password=password,
-            warehouse=warehouse,
-            database=database,
-            schema=schema
-        )
-        
-        return conn
-        
-    except snowflake.connector.errors.ProgrammingError as e:
-        st.error(f"❌ Snowflake Authentication Error: {str(e)}")
-        st.warning("Check your credentials in Streamlit Secrets (Cloud) or .env (Local)")
-        st.stop()
-    except Exception as e:
-        st.error(f"❌ Connection Error: {str(e)}")
-        st.stop()
+# ════════════════════════════
+# LOAD GTFS DATA LOCALLY
+# ════════════════════════════
+@st.cache_data
+def load_gtfs():
+    routes = pd.read_csv("gtfs_ttc/routes.txt")
+    trips = pd.read_csv("gtfs_ttc/trips.txt")
+    stops = pd.read_csv("gtfs_ttc/stops.txt")
+    stop_times = pd.read_csv("gtfs_ttc/stop_times.txt.gz")
+    return routes, trips, stops, stop_times
+
+routes, trips, stops, stop_times = load_gtfs()
+
+# Map route_type codes to labels
+ROUTE_TYPE_MAP = {0: "Streetcar", 1: "Subway", 2: "Rail", 3: "Bus"}
+routes["ROUTE_TYPE"] = routes["route_type"].map(ROUTE_TYPE_MAP).fillna("Other")
+
+# Merge trips with routes
+trips_merged = trips.merge(
+    routes[["route_id", "route_short_name", "route_long_name", "ROUTE_TYPE"]],
+    on="route_id", how="left"
+)
+
+# Merge stop_times with trips and stops
+stop_times_merged = stop_times.merge(
+    trips_merged[["trip_id", "route_id", "route_short_name", "route_long_name", "ROUTE_TYPE", "direction_id"]],
+    on="trip_id", how="left"
+).merge(
+    stops[["stop_id", "stop_name", "stop_lat", "stop_lon"]],
+    on="stop_id", how="left"
+)
+
+# Parse hour from arrival_time
+stop_times_merged["HOUR_OF_DAY"] = stop_times_merged["arrival_time"].str.split(":").str[0].astype(int)
+
+# ════════════════════════════
+# BUILD MART TABLES IN PANDAS
+# ════════════════════════════
+@st.cache_data
+def build_network_overview():
+    route_stats = trips_merged.groupby("ROUTE_TYPE").agg(
+        TOTAL_ROUTES=("route_id", "nunique"),
+        TOTAL_TRIPS=("trip_id", "nunique")
+    ).reset_index()
+
+    stop_stats = stop_times_merged.groupby("ROUTE_TYPE").agg(
+        UNIQUE_STOPS=("stop_id", "nunique"),
+        TOTAL_STOP_EVENTS=("stop_id", "count")
+    ).reset_index()
+
+    network = route_stats.merge(stop_stats, on="ROUTE_TYPE", how="left")
+    total_trips = network["TOTAL_TRIPS"].sum()
+    total_stops = network["UNIQUE_STOPS"].sum()
+    network["PCT_NETWORK_TRIPS"] = (network["TOTAL_TRIPS"] / total_trips * 100)
+    network["PCT_NETWORK_STOPS"] = (network["UNIQUE_STOPS"] / total_stops * 100)
+    network["AVG_STOPS_PER_TRIP"] = network["TOTAL_STOP_EVENTS"] / network["TOTAL_TRIPS"]
+    return network
 
 @st.cache_data
-def run_query(query):
-    """Execute query with error handling"""
-    try:
-        conn = get_connection()
-        cursor = conn.cursor()
-        cursor.execute(query)
-        columns = [col[0] for col in cursor.description]
-        data = cursor.fetchall()
-        return pd.DataFrame(data, columns=columns)
-        
-    except snowflake.connector.errors.ProgrammingError as e:
-        st.error(f"❌ Query Error: Table might not exist or wrong schema")
-        st.code(f"Query: {query}", language="sql")
-        st.stop()
-    except Exception as e:
-        st.error(f"❌ Error executing query: {str(e)}")
-        st.stop()
+def build_route_performance():
+    rp = stop_times_merged.groupby(["route_short_name", "route_long_name", "ROUTE_TYPE"]).agg(
+        TOTAL_TRIPS=("trip_id", "nunique"),
+        UNIQUE_STOPS=("stop_id", "nunique"),
+        TOTAL_STOP_EVENTS=("stop_id", "count")
+    ).reset_index()
+    rp["AVG_STOPS_PER_TRIP"] = rp["TOTAL_STOP_EVENTS"] / rp["TOTAL_TRIPS"]
+    rp = rp.sort_values("TOTAL_TRIPS", ascending=False).reset_index(drop=True)
+    rp.rename(columns={"route_short_name": "ROUTE_SHORT_NAME", "route_long_name": "ROUTE_LONG_NAME"}, inplace=True)
+    return rp
 
+@st.cache_data
+def build_stop_activity():
+    sa = stop_times_merged.groupby(["stop_id", "stop_name", "stop_lat", "stop_lon"]).agg(
+        TOTAL_VISITS=("trip_id", "count"),
+        ROUTES_SERVED=("route_id", "nunique")
+    ).reset_index()
+    sa.rename(columns={"stop_id": "STOP_ID", "stop_name": "STOP_NAME", "stop_lat": "STOP_LAT", "stop_lon": "STOP_LON"}, inplace=True)
+    sa = sa.sort_values("TOTAL_VISITS", ascending=False).reset_index(drop=True)
+
+    q75 = sa["TOTAL_VISITS"].quantile(0.75)
+    q90 = sa["TOTAL_VISITS"].quantile(0.90)
+    q99 = sa["TOTAL_VISITS"].quantile(0.99)
+    sa["STOP_CLASSIFICATION"] = pd.cut(
+        sa["TOTAL_VISITS"],
+        bins=[-1, q75, q90, q99, sa["TOTAL_VISITS"].max() + 1],
+        labels=["Low Activity", "Moderate", "High Activity", "Major Hub"]
+    )
+    return sa
+
+@st.cache_data
+def build_service_frequency():
+    sf = stop_times_merged.groupby("HOUR_OF_DAY").agg(
+        TOTAL_TRIPS=("trip_id", "count"),
+        UNIQUE_TRIPS=("trip_id", "nunique"),
+        STOPS_SERVED=("stop_id", "nunique")
+    ).reset_index()
+    sf = sf.sort_values("HOUR_OF_DAY")
+    daily_total = sf["TOTAL_TRIPS"].sum()
+    sf["PCT_OF_DAILY_TRIPS"] = sf["TOTAL_TRIPS"] / daily_total * 100
+
+    def classify_period(h):
+        if h in range(6, 10): return "Morning Peak"
+        elif h in range(16, 20): return "Evening Peak"
+        elif h in range(0, 6) or h >= 22: return "Off Peak"
+        else: return "Regular Service"
+
+    sf["SERVICE_PERIOD"] = sf["HOUR_OF_DAY"].apply(classify_period)
+    return sf
+
+@st.cache_data
+def build_trip_patterns():
+    dir_map = {0: "Outbound", 1: "Inbound"}
+    tp = stop_times_merged.copy()
+    tp["DIRECTION"] = tp["direction_id"].map(dir_map).fillna("Unknown")
+
+    trip_stop_counts = tp.groupby(["trip_id", "route_short_name", "route_long_name", "ROUTE_TYPE", "DIRECTION"]).agg(
+        STOP_COUNT=("stop_id", "count")
+    ).reset_index()
+
+    patterns = trip_stop_counts.groupby(["route_short_name", "route_long_name", "ROUTE_TYPE", "DIRECTION"]).agg(
+        TOTAL_TRIPS=("trip_id", "nunique"),
+        AVG_STOPS_PER_TRIP=("STOP_COUNT", "mean"),
+        MAX_STOPS=("STOP_COUNT", "max"),
+        MIN_STOPS=("STOP_COUNT", "min")
+    ).reset_index()
+    patterns = patterns.sort_values("TOTAL_TRIPS", ascending=False).reset_index(drop=True)
+    patterns.rename(columns={"route_short_name": "ROUTE_SHORT_NAME", "route_long_name": "ROUTE_LONG_NAME"}, inplace=True)
+    return patterns
+
+# ════════════════════════════
+# COLORS AND SIDEBAR
+# ════════════════════════════
 BLUE       = "#1F4E79"
 MED_BLUE   = "#2E75B6"
 LIGHT_BLUE = "#BDD7EE"
@@ -124,7 +161,7 @@ TEAL       = "#1D9E75"
 with st.sidebar:
     st.markdown("## 🚇 TTC Analytics")
     st.markdown("**Built by Sofia Ahmed**")
-    st.markdown("*DE · Snowflake · dbt · Python*")
+    st.markdown("*DE pipeline: Python, dbt, Snowflake*")
     st.divider()
     page = st.selectbox(
         "Navigate",
@@ -138,20 +175,20 @@ with st.sidebar:
     )
     st.divider()
     st.markdown("**Stack**")
-    st.markdown("🔷 Snowflake · dbt · Python")
+    st.markdown("🔷 Snowflake, dbt, Python")
     st.markdown("📊 TTC GTFS Static Feed")
     st.markdown("🔗 [LinkedIn](https://www.linkedin.com/in/sofiaanjum)")
     st.markdown("🌐 [Portfolio](https://sofiaanjum.github.io/webportfolio/)")
 
 # ════════════════════════════
-# PAGE 1 — EXECUTIVE SUMMARY
+# PAGE 1 - EXECUTIVE SUMMARY
 # ════════════════════════════
 if page == "Executive Summary":
-    st.title("🚇 TTC Network — Executive Summary")
+    st.title("🚇 TTC Network - Executive Summary")
     st.markdown("*How is the TTC network performing overall?*")
     st.divider()
 
-    network = run_query("SELECT * FROM mart_network_overview")
+    network = build_network_overview()
     total_routes      = int(network["TOTAL_ROUTES"].sum())
     total_trips       = int(network["TOTAL_TRIPS"].sum())
     unique_stops      = int(network["UNIQUE_STOPS"].sum())
@@ -213,28 +250,28 @@ if page == "Executive Summary":
         }),
         use_container_width=True, hide_index=True
     )
-    st.caption("TTC GTFS Static Feed · Python · Snowflake · dbt · Sofia Ahmed")
+    st.caption("TTC GTFS Static Feed - Python - Snowflake - dbt - Sofia Ahmed")
 
 
 # ════════════════════════════
-# PAGE 2 — ROUTE PERFORMANCE
+# PAGE 2 - ROUTE PERFORMANCE
 # ════════════════════════════
 elif page == "Route Performance":
     st.title("📊 Route Performance Intelligence")
     st.markdown("*Which routes are carrying the most load?*")
     st.divider()
 
-    routes = run_query("SELECT * FROM mart_route_performance ORDER BY total_trips DESC")
+    routes_perf = build_route_performance()
     color_map = {"Bus": BLUE, "Subway": ORANGE, "Streetcar": TEAL}
 
     c1, c2 = st.columns(2)
     type_filter = c1.multiselect(
         "Filter by Route Type",
-        options=routes["ROUTE_TYPE"].unique().tolist(),
-        default=routes["ROUTE_TYPE"].unique().tolist()
+        options=routes_perf["ROUTE_TYPE"].unique().tolist(),
+        default=routes_perf["ROUTE_TYPE"].unique().tolist()
     )
     top_n = c2.slider("Show Top N Routes", 5, 50, 15)
-    filtered = routes[routes["ROUTE_TYPE"].isin(type_filter)].head(top_n)
+    filtered = routes_perf[routes_perf["ROUTE_TYPE"].isin(type_filter)].head(top_n)
     st.divider()
 
     col_l, col_r = st.columns([3, 2])
@@ -278,9 +315,9 @@ elif page == "Route Performance":
         )
 
     st.divider()
-    st.subheader("Route Complexity — Avg Stops vs Total Trips")
+    st.subheader("Route Complexity - Avg Stops vs Total Trips")
     fig2 = px.scatter(
-        routes.head(50), x="AVG_STOPS_PER_TRIP", y="TOTAL_TRIPS",
+        routes_perf.head(50), x="AVG_STOPS_PER_TRIP", y="TOTAL_TRIPS",
         color="ROUTE_TYPE", size="UNIQUE_STOPS",
         hover_data=["ROUTE_SHORT_NAME", "ROUTE_LONG_NAME"],
         color_discrete_map=color_map,
@@ -288,32 +325,32 @@ elif page == "Route Performance":
     )
     fig2.update_layout(height=380)
     st.plotly_chart(fig2, use_container_width=True)
-    st.caption("TTC GTFS Static Feed · Python · Snowflake · dbt · Sofia Ahmed")
+    st.caption("TTC GTFS Static Feed - Python - Snowflake - dbt - Sofia Ahmed")
 
 
 # ════════════════════════════
-# PAGE 3 — STOP ACTIVITY
+# PAGE 3 - STOP ACTIVITY
 # ════════════════════════════
 elif page == "Stop Activity":
     st.title("📍 Stop and Ridership Intelligence")
     st.markdown("*Where are the highest demand stops?*")
     st.divider()
 
-    stops = run_query("SELECT * FROM mart_stop_activity ORDER BY total_visits DESC")
+    stops_act = build_stop_activity()
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Total Stops",    f"{len(stops):,}")
-    c2.metric("Major Hubs",     f"{len(stops[stops['STOP_CLASSIFICATION']=='Major Hub']):,}")
-    c3.metric("High Activity",  f"{len(stops[stops['STOP_CLASSIFICATION']=='High Activity']):,}")
-    c4.metric("Avg Routes/Stop",f"{stops['ROUTES_SERVED'].mean():.1f}")
+    c1.metric("Total Stops",    f"{len(stops_act):,}")
+    c2.metric("Major Hubs",     f"{len(stops_act[stops_act['STOP_CLASSIFICATION']=='Major Hub']):,}")
+    c3.metric("High Activity",  f"{len(stops_act[stops_act['STOP_CLASSIFICATION']=='High Activity']):,}")
+    c4.metric("Avg Routes/Stop",f"{stops_act['ROUTES_SERVED'].mean():.1f}")
     st.divider()
 
     class_filter = st.multiselect(
         "Filter by Classification",
-        options=stops["STOP_CLASSIFICATION"].unique().tolist(),
-        default=stops["STOP_CLASSIFICATION"].unique().tolist()
+        options=stops_act["STOP_CLASSIFICATION"].unique().tolist(),
+        default=stops_act["STOP_CLASSIFICATION"].unique().tolist()
     )
-    filtered_stops = stops[stops["STOP_CLASSIFICATION"].isin(class_filter)]
+    filtered_stops = stops_act[stops_act["STOP_CLASSIFICATION"].isin(class_filter)]
 
     col_l, col_r = st.columns([2, 3])
     with col_l:
@@ -334,7 +371,7 @@ elif page == "Stop Activity":
         st.plotly_chart(fig, use_container_width=True)
 
     with col_r:
-        st.subheader("Stop Location Map — Toronto")
+        st.subheader("Stop Location Map - Toronto")
         map_data = filtered_stops.dropna(subset=["STOP_LAT", "STOP_LON"])
         map_data = map_data[
             (map_data["STOP_LAT"].between(43.5, 43.9)) &
@@ -356,7 +393,7 @@ elif page == "Stop Activity":
 
     st.divider()
     st.subheader("Stop Classification Breakdown")
-    class_summary = stops.groupby("STOP_CLASSIFICATION").agg(
+    class_summary = stops_act.groupby("STOP_CLASSIFICATION").agg(
         Total_Stops=("STOP_ID", "count"),
         Avg_Visits=("TOTAL_VISITS", "mean"),
         Avg_Routes=("ROUTES_SERVED", "mean")
@@ -368,18 +405,18 @@ elif page == "Stop Activity":
         .format({"Total Stops": "{:,}", "Avg Visits": "{:,.0f}", "Avg Routes Served": "{:.1f}"}),
         use_container_width=True, hide_index=True
     )
-    st.caption("TTC GTFS Static Feed · Python · Snowflake · dbt · Sofia Ahmed")
+    st.caption("TTC GTFS Static Feed - Python - Snowflake - dbt - Sofia Ahmed")
 
 
 # ════════════════════════════
-# PAGE 4 — SERVICE FREQUENCY
+# PAGE 4 - SERVICE FREQUENCY
 # ════════════════════════════
 elif page == "Service Frequency":
     st.title("⏰ Service Frequency Analysis")
     st.markdown("*Is TTC providing adequate service during peak hours?*")
     st.divider()
 
-    freq = run_query("SELECT * FROM mart_service_frequency ORDER BY hour_of_day")
+    freq = build_service_frequency()
 
     peak    = int(freq[freq["SERVICE_PERIOD"].isin(["Morning Peak","Evening Peak"])]["TOTAL_TRIPS"].sum())
     offpeak = int(freq[freq["SERVICE_PERIOD"] == "Off Peak"]["TOTAL_TRIPS"].sum())
@@ -440,18 +477,18 @@ elif page == "Service Frequency":
         .format({"Total Trips": "{:,}", "Unique Trips": "{:,}", "Stops Served": "{:,}", "% of Daily": "{:.2f}%"}),
         use_container_width=True, hide_index=True
     )
-    st.caption("TTC GTFS Static Feed · Python · Snowflake · dbt · Sofia Ahmed")
+    st.caption("TTC GTFS Static Feed - Python - Snowflake - dbt - Sofia Ahmed")
 
 
 # ════════════════════════════
-# PAGE 5 — TRIP PATTERNS
+# PAGE 5 - TRIP PATTERNS
 # ════════════════════════════
 elif page == "Trip Patterns":
     st.title("🔄 Trip Patterns and Network Coverage")
     st.markdown("*How well does TTC cover the network?*")
     st.divider()
 
-    patterns = run_query("SELECT * FROM mart_trip_patterns ORDER BY total_trips DESC")
+    patterns = build_trip_patterns()
 
     total_trips    = int(patterns["TOTAL_TRIPS"].sum())
     avg_stops      = round(patterns["AVG_STOPS_PER_TRIP"].mean(), 1)
@@ -493,7 +530,7 @@ elif page == "Trip Patterns":
         st.plotly_chart(fig2, use_container_width=True)
 
     st.divider()
-    st.subheader("Top 20 Routes — Trip Comparison")
+    st.subheader("Top 20 Routes - Trip Comparison")
     top20 = patterns.groupby("ROUTE_SHORT_NAME")["TOTAL_TRIPS"].sum().reset_index()
     top20 = top20.sort_values("TOTAL_TRIPS", ascending=False).head(20)
     fig3 = px.line(
@@ -517,4 +554,4 @@ elif page == "Trip Patterns":
         .format({"Total Trips": "{:,}", "Avg Stops": "{:.1f}", "Max Stops": "{:,}", "Min Stops": "{:,}"}),
         use_container_width=True, hide_index=True
     )
-    st.caption("TTC GTFS Static Feed · Python · Snowflake · dbt · Sofia Ahmed")
+    st.caption("TTC GTFS Static Feed - Python - Snowflake - dbt - Sofia Ahmed")
